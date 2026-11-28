@@ -282,3 +282,36 @@ HBT regression tests check exact all-pair counts and boundary conventions,
 calibrated peak recovery, finite-window normalization, a simulated independent
 baseline, large timestamps, loss blocking and unchanged raw/NIST files. Hardware
 comparison against Swabian's correlation measurement remains a lab validation step.
+
+## One-step workflow: acquire, then check against the standards
+
+`nist_conformance.py` is the second process behind the acquisition script. It has no
+hardware or plotting dependency and never alters data. It does three things:
+
+1. **Pre-flight (before the hardware opens).** Prints whether the chosen target,
+   timeout, sampling plan, estimator path and run metadata can satisfy the plan.
+   Runs below 1,000,001 events per detector are labelled *diagnostic*.
+2. **Both detectors must reach the target.** NIST-sized runs (a target of at least
+   `RAW_SAMPLE_COUNT + 1`, or continuous mode) no longer stop when only channel A is
+   done. The live readout shows each channel as a percentage of its goal, the
+   estimated time left, and a warning when a detector exceeds `WARNING_CPS`.
+3. **Scorecard after the analysis.** Every run folder gets `NIST_SUMMARY.md` and
+   `nist_conformance.json`: each requirement with a status (PASS / FAIL / WARN /
+   NOT_RUN / UNASSESSED / INFO), the measured value, and a concrete next step.
+
+Checks include data integrity (loss, overflow, raw-file hashes still matching), the
+1,000,000-sample SP 800-90B input size, the official non-IID estimate, the SP 800-90B
+repetition-count and adaptive-proportion health tests (cutoffs from the assessed
+entropy), SP 800-22 pass proportions and p-value uniformity (aggregate verdict only
+at 55+ sequences), HBT statistics and the rate guardrail. Restart tests, the
+noise-source model and the other 12 STS tests are always listed as UNASSESSED.
+`ELIGIBLE` means the input requirements for the estimators that ran were met; it is
+never a compliance or certification claim.
+
+```text
+python hbt_nist_acquisition.py                      # menu: 9 = scorecard, 10 = set estimator path
+python hbt_nist_acquisition.py --mode conformance --folder "D:\measurements\RUN"
+python nist_conformance.py "D:\measurements\RUN"    # no instrument or plotting packages needed
+```
+
+The estimator path set in menu item 10 is saved in `.hbt_nist_config.json`.

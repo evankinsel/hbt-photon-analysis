@@ -156,7 +156,7 @@ class NistWorkflowTests(unittest.TestCase):
 
     def test_plan_saved_before_hardware_and_raw_saved_before_analysis(self):
         with tempfile.TemporaryDirectory() as d:
-            def collect(target, timeout, folder):
+            def collect(target, timeout, folder, min_b=None):
                 plan = json.loads((folder / "sampling_plan.json").read_text())
                 self.assertEqual(plan["provenance"], "before_acquisition")
                 self.assertEqual(json.loads((folder / "g2_plan.json").read_text())["provenance"],
@@ -173,7 +173,7 @@ class NistWorkflowTests(unittest.TestCase):
                  patch.object(hbt, "collect", side_effect=collect), \
                  patch.object(hbt, "analyze", side_effect=analyze), \
                  patch.object(hbt, "analyze_g2"), \
-                 patch.object(hbt, "characterize"), contextlib.redirect_stdout(io.StringIO()):
+                 patch.object(hbt, "characterize"), patch.object(hbt, "report_conformance"), contextlib.redirect_stdout(io.StringIO()):
                 hbt.run_acquisition(2, 1)
 
     def make_run(self, folder, n=401):

@@ -36,12 +36,18 @@ import argparse
 import hashlib
 import re
 import subprocess
+import sys
 
 from scipy.special import gammaincc
 from scipy.stats import chi2
 
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Spyder's "run file" does not always put the script folder on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nist_conformance as conformance
+from nist_conformance import acquisition_problems  # single source of truth
 
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -343,12 +349,17 @@ def drain_stream(stream, buffers, counters, journal=None):
     )
 
 
-def collect(target=None, timeout=None, folder=None):
+def collect(target=None, timeout=None, folder=None, min_b=None):
     """
     Acquire both SPAD channels.
 
     target=None and timeout=None:
         Continuous acquisition until Ctrl+C.
+
+    min_b:
+        Also keep recording until channel B has this many events. NIST-sized
+        runs need the planned sample count on BOTH detectors, so a run must not
+        end just because channel A got there first.
 
     A normal manual stop saves all accumulated timestamps.
     """
@@ -422,7 +433,8 @@ def collect(target=None, timeout=None, folder=None):
         start = time.monotonic()
         next_print = start + 5
 
-        while target is None or counters[CH_A] < target:
+        while (target is None or counters[CH_A] < target
+               or (min_b is not None and counters[CH_B] < min_b)):
 
             elapsed = time.monotonic() - start
 
@@ -450,12 +462,27 @@ def collect(target=None, timeout=None, folder=None):
                     0.001
                 )
 
+                progress = ""
+                goal = min_b if min_b is not None else target
+                if goal:
+                    pa = 100 * min(counters[CH_A] / (target or goal), 1)
+                    pb = 100 * min(counters[CH_B] / (min_b or goal), 1)
+                    slowest = min(counters[CH_A] / (target or goal),
+                                  counters[CH_B] / (min_b or goal))
+                    eta = (elapsed * (1 - slowest) / slowest) if slowest > 0 else None
+                    progress = (f" | target A {pa:.0f}% B {pb:.0f}%"
+                                + (f", ~{eta:,.0f} s left" if eta is not None else ""))
+                hot = [name for name, ch in (("A", CH_A), ("B", CH_B))
+                       if counters[ch] / elapsed > WARNING_CPS]
                 print(
                     f"Live: "
                     f"A {counters[CH_A]:,} "
                     f"({counters[CH_A] / elapsed:,.1f} cps) | "
                     f"B {counters[CH_B]:,} "
                     f"({counters[CH_B] / elapsed:,.1f} cps)"
+                    + progress
+                    + (f" | WARNING: {'/'.join(hot)} above {WARNING_CPS:,} cps, add attenuation"
+                       if hot else "")
                 )
 
                 next_print = time.monotonic() + 5
@@ -532,6 +559,14 @@ def collect(target=None, timeout=None, folder=None):
     ):
         status = "incomplete"
         error = "Insufficient channel-A events."
+
+    if (
+        status == "complete"
+        and min_b is not None
+        and counters[CH_B] < min_b
+    ):
+        status = "incomplete"
+        error = f"Insufficient channel-B events ({counters[CH_B]:,} of {min_b:,})."
 
     if (
         status in {"complete", "stopped_by_user"}
@@ -1280,16 +1315,6 @@ def run_non_iid(sample_file, bits_per_symbol, executable=None, timeout=EA_TIMEOU
     return report
 
 
-def acquisition_problems(info):
-    problems = []
-    if info.get("valid") is not True or info.get("status") not in {"complete", "stopped_by_user"}:
-        problems.append("Acquisition is not marked complete or normally stopped")
-    for key in ("missed_events", "non_photon_tags", "hardware_overflows"):
-        if type(info.get(key)) is not int or info[key] != 0:
-            problems.append(f"{key} must be explicitly recorded as zero")
-    return problems
-
-
 def analyze(folder):
     """Branch the same selected intervals into raw-symbol assessment and extraction.
 
@@ -1633,8 +1658,8 @@ def main(argv=None):
     global SP22_SEQUENCE_BITS, SP22_BLOCK_BITS
     global G2_ENABLED, G2_BIN_WIDTH_PS, G2_HALF_BINS, G2_DELAY_PS
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["menu", "selftest", "short", "full", "continuous", "analyze", "g2"], default=MODE)
-    parser.add_argument("--folder", type=Path, help="Saved acquisition folder for --mode analyze or g2")
+    parser.add_argument("--mode", choices=["menu", "selftest", "short", "full", "continuous", "analyze", "g2", "conformance"], default=MODE)
+    parser.add_argument("--folder", type=Path, help="Saved acquisition folder for --mode analyze, g2 or conformance")
     parser.add_argument("--no-show", action="store_true", help="Save PDFs without opening windows")
     parser.add_argument("--ea-non-iid", help="Official ea_non_iid executable; not run unless specified")
     parser.add_argument("--samples", type=int, default=RAW_SAMPLE_COUNT)
@@ -1675,6 +1700,7 @@ def load_user_config():
     global OPERATOR
     global SAMPLE_ID
     global RUN_NOTES
+    global EA_NON_IID
 
     try:
 
@@ -1706,6 +1732,9 @@ def load_user_config():
                 RUN_NOTES
             )
 
+            # A command-line --ea-non-iid still wins over the saved path.
+            EA_NON_IID = EA_NON_IID or data.get("ea_non_iid")
+
     except Exception:
         pass
 
@@ -1716,7 +1745,8 @@ def save_user_config():
         "save_root": str(SAVE_ROOT),
         "operator": OPERATOR,
         "sample_id": SAMPLE_ID,
-        "run_notes": RUN_NOTES
+        "run_notes": RUN_NOTES,
+        "ea_non_iid": EA_NON_IID
     }
 
     try:
@@ -1795,6 +1825,26 @@ def edit_metadata():
     )
 
     save_user_config()
+
+
+def set_estimator():
+    """Point the script at the official ea_non_iid executable (saved for next time)."""
+    global EA_NON_IID
+    path, how = conformance.find_estimator(EA_NON_IID)
+    print("\nSP 800-90B estimator:", path or how)
+    response = input("Path to ea_non_iid (Enter = keep, - = clear): ").strip().strip('"')
+    if not response:
+        return
+    if response == "-":
+        EA_NON_IID = None
+    elif conformance.find_estimator(response)[0] is None:
+        print("Not found or not executable here; unchanged. "
+              "(A Linux build cannot be started by Windows Python; use WSL/Linux.)")
+        return
+    else:
+        EA_NON_IID = response
+    save_user_config()
+    print("Estimator set to:", EA_NON_IID)
 
 
 def set_save_folder():
@@ -2012,11 +2062,33 @@ def analyze_saved_run(folder=None):
     analyze(folder)
     analyze_g2(folder)
     characterize(raw, info, folder)
+    report_conformance(folder)
 
     print(
         "Analysis saved to:",
         folder.resolve()
     )
+
+
+def report_conformance(folder):
+    """Match the finished run against the NIST requirements and print a scorecard.
+
+    Never allowed to disturb saved data: any failure here is reported and ignored.
+    """
+    try:
+        report = conformance.evaluate_run(folder)
+        print(conformance.format_scorecard(report))
+        return report
+    except Exception as exc:  # noqa: BLE001 - the recording is already safe on disk
+        print(f"NIST conformance check failed ({type(exc).__name__}: {exc}); data is unaffected.")
+        return None
+
+
+def conformance_for_saved_run(folder=None):
+    """Menu action: re-evaluate an already analysed run without redoing any analysis."""
+    folder = folder or choose_saved_run()
+    if folder is not None:
+        report_conformance(Path(folder))
 
 
 # ============================================================
@@ -2035,10 +2107,19 @@ def run_acquisition(target=None, timeout=None):
         exist_ok=True
     )
 
+    plan = sampling_plan("before_acquisition")
+    required = plan["sample_count"] + 1  # N consecutive intervals need N+1 timestamps
+    print(conformance.format_preflight(conformance.preflight(
+        plan, target, timeout, EA_NON_IID,
+        {"operator": OPERATOR, "sample_id": SAMPLE_ID, "TEC setpoint": TEMP_SETPOINT_C,
+         "bias current": LASER_BIAS_MA}, WARNING_CPS)))
+    # Runs sized for the NIST assessment wait for BOTH detectors; short runs stay diagnostic.
+    min_b = required if (target is None or target >= required) else None
+
     folder = SAVE_ROOT / stamp()
 
     folder.mkdir()
-    save_json(folder / "sampling_plan.json", sampling_plan("before_acquisition"))
+    save_json(folder / "sampling_plan.json", plan)
     save_json(folder / "g2_plan.json", g2_settings("before_acquisition"))
 
     print(
@@ -2076,7 +2157,8 @@ def run_acquisition(target=None, timeout=None):
     raw, info = collect(
         target,
         timeout,
-        folder
+        folder,
+        min_b=min_b
     )
 
     acquisition_end = datetime.now(
@@ -2122,6 +2204,7 @@ def run_acquisition(target=None, timeout=None):
     analyze(folder)  # Also writes a blocked report for invalid acquisitions.
     analyze_g2(folder)
     characterize(raw, info, folder)
+    report_conformance(folder)
 
     print(
         "\nEXPERIMENT SAVED:",
@@ -2157,6 +2240,10 @@ def run_mode(mode):
     elif mode == "analyze":
 
         analyze_saved_run()
+
+    elif mode == "conformance":
+
+        conformance_for_saved_run(ANALYZE_FOLDER)
 
     elif mode == "g2":
 
@@ -2236,6 +2323,14 @@ def experiment_menu():
         )
 
         print(
+            "9. NIST conformance   Scorecard for a saved run"
+        )
+
+        print(
+            "10. Set 90B estimator Path to official ea_non_iid"
+        )
+
+        print(
             "0. Exit"
         )
 
@@ -2252,13 +2347,20 @@ def experiment_menu():
             "Laser settings are controlled manually."
         )
 
+        est_path, est_how = conformance.find_estimator(EA_NON_IID)
+
+        print(
+            "SP 800-90B estimator:",
+            est_path or f"{est_how} (entropy step will be NOT_RUN)"
+        )
+
         print(
             "Save folder:",
             SAVE_ROOT
         )
 
         choice = input(
-            "\nSelect 0-8: "
+            "\nSelect 0-10: "
         ).strip()
 
         if choice in {
@@ -2284,13 +2386,19 @@ def experiment_menu():
             set_save_folder()
             continue
 
+        if choice == "10":
+
+            set_estimator()
+            continue
+
         choices = {
             "1": "selftest",
             "2": "short",
             "3": "full",
             "4": "analyze",
             "7": "continuous",
-            "8": "g2"
+            "8": "g2",
+            "9": "conformance"
         }
 
         mode = choices.get(
@@ -2300,7 +2408,7 @@ def experiment_menu():
         if mode is None:
 
             print(
-                "Choose 0, 1, 2, 3, 4, 5, 6, 7, or 8."
+                "Choose a number from 0 to 10."
             )
 
             continue
