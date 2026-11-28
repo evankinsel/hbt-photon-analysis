@@ -1,7 +1,7 @@
 # HBT photon timing: NIST research workflow
 
 `hbt_nist_acquisition.py` is a separate, standalone extension of
-`trng_ase_acquisition.py`. The original acquisition script stays unchanged.
+`legacy/trng_ase_acquisition.py`. The original acquisition script stays unchanged.
 It retains the dual-SPAD acquisition menu, short/full/continuous modes, saved-run
 analysis, experiment metadata, detector balance, inter-arrival PDFs and offline
 math checks. Laser current, temperature and ND attenuation are controlled manually.
