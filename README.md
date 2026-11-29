@@ -34,3 +34,7 @@ The Python analysis pipeline handles timestamp ingestion, interval calculations,
    * If $\Delta t_{2k} < \Delta t_{2k+1} \longrightarrow 0$
    * Discards ties ($\Delta t_{2k} = \Delta t_{2k+1}$) and logs retained bit yield and residual bias.
 4. **Diagnostics Suite:** Evaluates count rate drift over time, generates inter-arrival histograms, computes min-entropy ($H_\infty$), and executes selected NIST SP 800-22 tests as descriptive diagnostics.
+
+## NIST assessment tooling
+
+`hbt_nist_acquisition.py` records and analyses runs; `nist_conformance.py` checks each run against SP 800-90B / SP 800-22 requirements and writes `NIST_SUMMARY.md`. See `NIST_WORKFLOW.md`. Tests: `python -m unittest discover -p "test_*.py"`.
